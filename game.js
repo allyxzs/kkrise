@@ -10,8 +10,15 @@
     'A máquina de café pediu férias por escrito.',
     'Alguém falou "é só reiniciar" para uma samambaia.'
   ];
-  let running = false, seconds = 60, points = 0, coffeeCooldown = 0, seed = 1024, ticks = 0, timer;
+  let running = false, seconds = 60, points = 0, coffeeCooldown = 0, seed = 1024, currentSeed = 1024, ticks = 0, timer;
+  let lastTickAt = 0, pausedAt = 0;
   let audio;
+
+  // localStorage pode lancar erro (modo privado, cookies bloqueados): o jogo nao pode morrer por isso.
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch { /* recorde e opcional */ } }
+  };
 
   function random() {
     seed ^= seed << 13;
@@ -19,10 +26,17 @@
     seed ^= seed << 5;
     return (seed >>> 0) / 4294967296;
   }
+  // Cada expediente tem uma semente nova; ?seed=NUMERO repete a mesma crise (desafio compartilhavel).
+  function pickSeed() {
+    const fromUrl = Number.parseInt(new URLSearchParams(location.search).get('seed'), 10);
+    if (Number.isFinite(fromUrl) && fromUrl !== 0) return fromUrl >>> 0 || 1024;
+    return ((Date.now() % 2147483646) + 1) >>> 0;
+  }
   function say(message) { $('bulletin').textContent = message; }
   function sound(pitch = 440) {
     try {
       audio ||= new AudioContext();
+      if (audio.state === 'suspended') audio.resume();
       const oscillator = audio.createOscillator();
       const gain = audio.createGain();
       oscillator.type = 'triangle';
@@ -56,7 +70,11 @@
     $('score').textContent = points;
     $('coffee').disabled = !running || coffeeCooldown > 0;
     $('coffee-label').textContent = coffeeCooldown ? `AGUARDE ${coffeeCooldown}S` : 'PRONTO';
-    $('record').textContent = `recorde ${localStorage.getItem('kkrise-recorde') || 0}`;
+    $('record').textContent = `recorde ${store.get('kkrise-recorde') || 0}`;
+    if (running) {
+      const sick = count();
+      $('phase').textContent = sick >= 25 ? 'PÂNICO NO ANDAR 32' : sick >= 10 ? 'ALERTA VERMELHO' : 'ALERTA LARANJA';
+    }
   }
   function infect(index) {
     if (rooms[index].safe || rooms[index].sick) return false;
@@ -75,15 +93,16 @@
     $('overlay-text').textContent = won ? `Você conteve ${points} risadas e ganhou o respeito de ninguém.` : `Você conteve ${points} risadas. A diretoria decidiu proibir piadas por circular interna.`;
     $('phase').textContent = won ? 'CRISE CONTIDA' : 'CAOS GENERALIZADO';
     $('restart').disabled = false;
-    const best = Number(localStorage.getItem('kkrise-recorde') || 0);
-    if (points > best) localStorage.setItem('kkrise-recorde', String(points));
+    $('start').disabled = false;
+    $('start').innerHTML = 'Começar novo expediente <span>↗</span>';
+    const best = Number(store.get('kkrise-recorde') || 0);
+    if (points > best) store.set('kkrise-recorde', String(points));
     say(won ? 'COMUNICADO: segunda-feira concluída sem gargalhada coletiva.' : 'COMUNICADO: todos foram enviados para casa para rir em silêncio.');
     draw();
   }
   function tick() {
     seconds--; ticks++;
     if (coffeeCooldown) coffeeCooldown--;
-    rooms.forEach(room => { if (room.safe) room.safe--; });
     const spread = [];
     rooms.forEach((room, index) => {
       if (room.sick && random() < .28) {
@@ -93,25 +112,44 @@
     });
     spread.forEach(infect);
     if (ticks % 7 === 0 || count() === 0) incident();
+    // A protecao so desconta depois da propagacao: cafe protege 5 segundos de verdade.
+    rooms.forEach(room => { if (room.safe) room.safe--; });
     if (ticks % 8 === 0) say(jokes[Math.floor(random() * jokes.length)]);
     draw();
     if (count() >= 40) end(false);
     else if (seconds <= 0) end(true);
   }
+  // Relogio por timestamp: aba em segundo plano nao estica nem comprime o expediente.
+  function loop() {
+    if (!running || pausedAt) return;
+    const elapsed = Math.floor((Date.now() - lastTickAt) / 1000);
+    if (elapsed <= 0) return;
+    const steps = Math.min(elapsed, 60);
+    for (let i = 0; i < steps && running; i++) tick();
+    lastTickAt += steps * 1000;
+    if (Date.now() - lastTickAt >= 1000) lastTickAt = Date.now();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!running) return;
+    if (document.hidden) pausedAt = Date.now();
+    else if (pausedAt) { lastTickAt += Date.now() - pausedAt; pausedAt = 0; }
+  });
   function start() {
     clearInterval(timer);
     rooms.forEach(room => { room.sick = false; room.safe = 0; });
-    seed = 1024; ticks = 0; seconds = 60; points = 0; coffeeCooldown = 0;
+    currentSeed = pickSeed();
+    seed = currentSeed;
+    ticks = 0; seconds = 60; points = 0; coffeeCooldown = 0; pausedAt = 0;
     running = true;
     for (let i = 0; i < 3; i++) incident();
     $('overlay').classList.add('hidden');
-    $('phase').textContent = 'ALERTA LARANJA';
-    $('start').textContent = 'Expediente em andamento ↗';
+    $('start').innerHTML = 'Expediente em andamento <span>↗</span>';
     $('start').disabled = true;
     $('restart').disabled = false;
-    say('ALERTA: piada detectada perto da copa. Toque nas salas vermelhas!');
+    say(`ALERTA: piada detectada perto da copa. Toque nas salas vermelhas! (semente da crise: ${currentSeed})`);
     draw();
-    timer = setInterval(tick, 1000);
+    lastTickAt = Date.now();
+    timer = setInterval(loop, 200);
   }
   for (let i = 0; i < 64; i++) {
     const button = document.createElement('button');
@@ -145,22 +183,35 @@
   $('restart').onclick = start;
   $('report').onclick = () => {
     const result = running ? 'EM ANDAMENTO' : $('phase').textContent;
-    const text = `KKRISE / RELATÓRIO DE INCIDENTE\n\nEquipe: 1.024 funcionários (risadas.txt)\nSalas: 64\nEstado: ${result}\nTempo restante: ${seconds}s\nRisadas contidas: ${points / 10}\nPontuação: ${points}\n\nAssinado: a pessoa do RH que tentou.\n`;
+    const text = `KKRISE / RELATÓRIO DE INCIDENTE\n\nEquipe: 1.024 funcionários (risadas.txt)\nSalas: 64\nEstado: ${result}\nTempo restante: ${seconds}s\nRisadas contidas: ${points / 10}\nPontuação: ${points}\nSemente da crise: ${currentSeed} (repita com ?seed=${currentSeed})\n\nAssinado: a pessoa do RH que tentou.\n`;
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
     const a = document.createElement('a'); a.href = url; a.download = 'relatorio-kkrise.txt'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 3000);
   };
-  fetch('risadas.txt').then(response => {
-    if (!response.ok) throw Error('Arquivo indisponível');
-    return response.text();
-  }).then(text => {
-    if (text.length !== 1024 || !/^k{1024}$/.test(text)) throw Error('O arquivo deve conter 1.024 letras k.');
+  function release(status) {
     $('start').disabled = false;
     $('report').disabled = false;
-    $('load-status').textContent = '1.024 funcionários encontrados. Infelizmente.';
+    $('load-status').textContent = status;
     draw();
-  }).catch(() => {
-    $('load-status').textContent = 'Abra pelo servidor local: bash iniciar.sh';
+  }
+  fetch('risadas.txt').then(response => {
+    if (!response.ok) throw new Error('Arquivo indisponível');
+    return response.text();
+  }).then(text => {
+    if (text.length !== 1024 || !/^k{1024}$/.test(text)) {
+      const error = new Error('O arquivo deve conter 1.024 letras k.');
+      error.validation = true;
+      throw error;
+    }
+    release('1.024 funcionários encontrados. Infelizmente.');
+  }).catch(error => {
+    if (error && error.validation) {
+      // Arquivo presente mas adulterado: a brincadeira exige os 1.024 k exatos.
+      $('load-status').textContent = 'O arquivo risadas.txt não contém exatamente 1.024 letras k. O RH está investigando.';
+      return;
+    }
+    // Sem servidor (file://) o fetch falha: a equipe reserva assume e o jogo nao fica morto.
+    release('Não consegui conferir o risadas.txt (abriu o arquivo direto?). A equipe reserva de 1.024 funcionários assumiu.');
   });
   draw();
 })();
